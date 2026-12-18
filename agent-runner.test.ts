@@ -11,6 +11,7 @@ import {
   cloudChat,
   compact,
   ownModelChat,
+  normalizeGatewayBaseUrl,
   pruneFiles,
   type AgentChat,
   type AgentConversation,
@@ -396,6 +397,82 @@ describe("model providers", () => {
     expect(seen!.url).toBe("http://localhost:11434/v1/chat/completions");
     expect(new Headers(seen!.init.headers).get("authorization")).toBe("Bearer k");
     expect(JSON.parse(String(seen!.init.body)).model).toBe("qwen3");
+  });
+
+  test("normalizes a Responses request and response", async () => {
+    let seen: { url: string; init: RequestInit } | undefined;
+    const chat = ownModelChat({ baseUrl: "https://api.openai.com", model: "gpt-5", apiKey: "k", apiFormat: "openai-responses" }, (async (url: string, init: RequestInit) => {
+      seen = { url, init };
+      return Response.json({ output: [
+        { type: "message", content: [{ type: "output_text", text: "hello" }] },
+        { type: "function_call", call_id: "call-1", name: "search", arguments: { q: "x" } },
+      ] });
+    }) as typeof fetch);
+    const result = await chat({
+      messages: [{ role: "system", content: "Be brief" }, { role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "search", description: "Search", parameters: { type: "object" } } }],
+    }, new AbortController().signal);
+    const body = JSON.parse(String(seen!.init.body));
+    expect(seen!.url).toBe("https://api.openai.com/v1/responses");
+    expect(new Headers(seen!.init.headers).get("authorization")).toBe("Bearer k");
+    expect(body.store).toBe(false);
+    expect(body.instructions).toBe("Be brief");
+    expect(body.input[0]).toEqual({ role: "user", content: [{ type: "input_text", text: "hi" }] });
+    expect(body.tools[0]).toEqual({ type: "function", name: "search", description: "Search", parameters: { type: "object" } });
+    expect(result.message.content).toBe("hello");
+    expect(result.toolCalls).toEqual([{ id: "call-1", name: "search", args: { q: "x" } }]);
+  });
+
+  test("normalizes Anthropic Messages and requires its headers and token limit", async () => {
+    let seen: { url: string; init: RequestInit } | undefined;
+    const chat = ownModelChat({ baseUrl: "https://api.anthropic.com", model: "claude-sonnet", apiKey: "k", apiFormat: "anthropic-messages" }, (async (url: string, init: RequestInit) => {
+      seen = { url, init };
+      return Response.json({ content: [
+        { type: "text", text: "hello" },
+        { type: "tool_use", id: "tool-1", name: "search", input: { q: "x" } },
+      ] });
+    }) as typeof fetch);
+    const result = await chat({
+      messages: [{ role: "system", content: "Be brief" }, { role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "search", description: "Search", parameters: { type: "object" } } }],
+      maxTokens: 16,
+    }, new AbortController().signal);
+    const body = JSON.parse(String(seen!.init.body));
+    const headers = new Headers(seen!.init.headers);
+    expect(seen!.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(headers.get("x-api-key")).toBe("k");
+    expect(headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(body.system).toBe("Be brief");
+    expect(body.max_tokens).toBe(16);
+    expect(body.tools[0].input_schema).toEqual({ type: "object" });
+    expect(result.toolCalls).toEqual([{ id: "tool-1", name: "search", args: { q: "x" } }]);
+  });
+
+  test("parses streaming tool calls from all gateway formats", async () => {
+    const stream = (text: string) => new Response(text, { headers: { "content-type": "text/event-stream" } });
+    const chatResult = await ownModelChat({ baseUrl: "http://localhost:1", model: "m" }, (async () => stream([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "c", function: { name: "go", arguments: '{"x":' } }] } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: "1}" } }] } }] })}`,
+    ].join("\n\n") + "\n\ndata: [DONE]\n")) as typeof fetch)({ messages: [{ role: "user", content: "hi" }], tools: [] }, new AbortController().signal);
+    expect(chatResult.toolCalls).toEqual([{ id: "c", name: "go", args: { x: 1 } }]);
+
+    const responseResult = await ownModelChat({ baseUrl: "http://localhost:1", model: "m", apiFormat: "openai-responses" }, (async () => stream([
+      `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item", call_id: "c", name: "go" } })}`,
+      `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item", delta: '{"x":1}' })}`,
+    ].join("\n\n") + "\n\n")) as typeof fetch)({ messages: [{ role: "user", content: "hi" }], tools: [] }, new AbortController().signal);
+    expect(responseResult.toolCalls).toEqual([{ id: "c", name: "go", args: { x: 1 } }]);
+
+    const anthropicResult = await ownModelChat({ baseUrl: "http://localhost:1", model: "m", apiKey: "k", apiFormat: "anthropic-messages" }, (async () => stream([
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "c", name: "go" } })}`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"x":1}' } })}`,
+    ].join("\n\n") + "\n\n")) as typeof fetch)({ messages: [{ role: "user", content: "hi" }], tools: [] }, new AbortController().signal);
+    expect(anthropicResult.toolCalls).toEqual([{ id: "c", name: "go", args: { x: 1 } }]);
+  });
+
+  test("adds /v1 to a gateway URL without changing a configured /v1 path", () => {
+    expect(normalizeGatewayBaseUrl("http://localhost:11434")).toBe("http://localhost:11434/v1");
+    expect(normalizeGatewayBaseUrl("http://localhost:11434/v1/")).toBe("http://localhost:11434/v1");
   });
 
   test("own model errors name the server", async () => {

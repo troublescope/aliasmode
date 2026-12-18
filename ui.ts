@@ -816,6 +816,10 @@ export async function handleUiRequest(
       if (pathname === "/ui/api/agent/settings" && req.method === "POST") {
         return noStoreJson({ ok: true, settings: agent.saveSettings(await req.json()) });
       }
+      if (pathname === "/ui/api/agent/test-connection" && req.method === "POST") {
+        await agent.testConnection(await req.json());
+        return noStoreJson({ ok: true });
+      }
       if (pathname === "/ui/api/agent/conversations" && req.method === "POST") {
         return noStoreJson({ ok: true, conversation: agent.start((await req.json())?.prompt) });
       }

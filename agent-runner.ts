@@ -6,7 +6,8 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { CloudApiError } from "./cloud-client.ts";
 
-/** OpenAI chat-completions message, the format DeepSeek, OpenRouter, Ollama and LM Studio all accept. */
+export type AgentApiFormat = "openai-chat" | "openai-responses" | "anthropic-messages";
+
 export interface AgentMessage {
   role: "user" | "assistant" | "tool";
   content: string | null;
@@ -37,6 +38,8 @@ export interface AgentSettings {
   baseUrl?: string;
   model?: string;
   apiKey?: string;
+  /** Missing means the original OpenAI Chat Completions format. */
+  apiFormat?: AgentApiFormat;
 }
 
 export interface AgentSettingsView {
@@ -44,6 +47,7 @@ export interface AgentSettingsView {
   baseUrl: string;
   model: string;
   hasKey: boolean;
+  apiFormat?: AgentApiFormat;
 }
 
 export interface AgentTool {
@@ -63,10 +67,28 @@ export interface AgentToolSession {
 export interface AgentChatRequest {
   messages: ({ role: "system"; content: string } | AgentMessage)[];
   tools: { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }[];
+  /** Used by Test connection to keep the probe inexpensive. */
+  maxTokens?: number;
+}
+
+export interface AgentToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface AgentToolResult {
+  id: string;
+  result: string;
 }
 
 export interface AgentChatResult {
+  /** Kept in Chat Completions shape for the stored transcript and existing Cloud adapter. */
   message: AgentMessage;
+  /** Every provider adapter exposes tool calls in this normalized shape. */
+  toolCalls?: AgentToolCall[];
+  /** Normalized tool results when an adapter reads them from an input transcript. */
+  toolResults?: AgentToolResult[];
   billedMicro?: number;
 }
 
@@ -139,7 +161,7 @@ export interface AgentRunnerOptions {
   openTools: (filesDir: string) => AgentToolSession;
   /** Model provider: AliasMode credits (undefined without a Cloud account) or the user's own model. */
   cloudChat?: () => AgentChat | undefined;
-  ownChat?: (settings: Required<Pick<AgentSettings, "baseUrl" | "model">> & { apiKey?: string }) => AgentChat;
+  ownChat?: (settings: Required<Pick<AgentSettings, "baseUrl" | "model">> & { apiKey?: string; apiFormat: AgentApiFormat }) => AgentChat;
   trash: (operation: "list" | "restore", profileIds?: string[]) => Promise<unknown>;
   log?: (message: string) => void;
 }
@@ -185,6 +207,7 @@ export class AgentRunner {
         ...(typeof raw.baseUrl === "string" ? { baseUrl: raw.baseUrl } : {}),
         ...(typeof raw.model === "string" ? { model: raw.model } : {}),
         ...(typeof raw.apiKey === "string" && raw.apiKey ? { apiKey: raw.apiKey } : {}),
+        ...(isApiFormat(raw.apiFormat) && raw.apiFormat !== "openai-chat" ? { apiFormat: raw.apiFormat } : detectApiFormat(raw.baseUrl)),
       };
     } catch {
       return { source: "aliasmode" };
@@ -193,7 +216,8 @@ export class AgentRunner {
 
   settingsView(): AgentSettingsView {
     const settings = this.settings();
-    return { source: settings.source, baseUrl: settings.baseUrl ?? "", model: settings.model ?? "", hasKey: !!settings.apiKey };
+    return { source: settings.source, baseUrl: settings.baseUrl ?? "", model: settings.model ?? "", hasKey: !!settings.apiKey,
+      ...(settings.apiFormat && settings.apiFormat !== "openai-chat" ? { apiFormat: settings.apiFormat } : {}) };
   }
 
   /** `apiKey` undefined keeps the saved key; an empty string removes it. */
@@ -201,16 +225,33 @@ export class AgentRunner {
     const body = (input ?? {}) as Record<string, unknown>;
     if (body.source !== "aliasmode" && body.source !== "own") throw new AgentError("Choose a model source");
     const current = this.settings();
-    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim().replace(/\/+$/, "") : current.baseUrl;
+    const baseUrl = typeof body.baseUrl === "string" ? normalizeGatewayBaseUrl(body.baseUrl) : current.baseUrl;
     const model = typeof body.model === "string" ? body.model.trim() : current.model;
+    const apiFormat = typeof body.apiFormat === "string" && isApiFormat(body.apiFormat) ? body.apiFormat : (current.apiFormat ?? "openai-chat");
     if (body.source === "own") {
       if (!baseUrl || !/^https?:\/\//.test(baseUrl)) throw new AgentError("Enter the model server URL, for example http://localhost:11434/v1");
       if (!model) throw new AgentError("Enter the model name");
     }
     const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : current.apiKey;
-    const next: AgentSettings = { source: body.source, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(apiKey ? { apiKey } : {}) };
+    if (body.source === "own" && apiFormat === "anthropic-messages" && !apiKey) throw new AgentError("An API key is required for Anthropic Messages");
+    const next: AgentSettings = { source: body.source, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(apiKey ? { apiKey } : {}), ...(apiFormat !== "openai-chat" ? { apiFormat } : {}) };
     writeJson(this.settingsPath(), next, true);
     return this.settingsView();
+  }
+
+  async testConnection(input: unknown): Promise<void> {
+    const body = (input ?? {}) as Record<string, unknown>;
+    if (body.source !== "own") throw new AgentError("Choose Your own model to test the connection");
+    const current = this.settings();
+    const baseUrl = typeof body.baseUrl === "string" ? normalizeGatewayBaseUrl(body.baseUrl) : current.baseUrl;
+    const model = typeof body.model === "string" ? body.model.trim() : current.model;
+    const apiFormat = typeof body.apiFormat === "string" && isApiFormat(body.apiFormat) ? body.apiFormat : (current.apiFormat ?? "openai-chat");
+    const apiKey = typeof body.apiKey === "string" && body.apiKey.trim() ? body.apiKey.trim() : current.apiKey;
+    if (!baseUrl || !/^https?:\/\//.test(baseUrl)) throw new AgentError("Enter the model server URL, for example http://localhost:11434/v1");
+    if (!model) throw new AgentError("Enter the model name");
+    if (apiFormat === "anthropic-messages" && !apiKey) throw new AgentError("An API key is required for Anthropic Messages");
+    if (!this.options.ownChat) throw new AgentError("Your model is unavailable", 503);
+    await this.options.ownChat({ baseUrl, model, apiKey, apiFormat })({ messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 16 }, new AbortController().signal);
   }
 
   list(): AgentConversationSummary[] {
@@ -350,7 +391,7 @@ export class AgentRunner {
     const settings = this.settings();
     if (settings.source === "own") {
       if (!settings.baseUrl || !settings.model || !this.options.ownChat) throw new AgentError("Set up your own model in Agent settings");
-      return this.options.ownChat({ baseUrl: settings.baseUrl, model: settings.model, apiKey: settings.apiKey });
+      return this.options.ownChat({ baseUrl: settings.baseUrl, model: settings.model, apiKey: settings.apiKey, apiFormat: settings.apiFormat ?? "openai-chat" });
     }
     const chat = this.options.cloudChat?.();
     if (!chat) throw new AgentError("Sign in to AliasMode Cloud to use AliasMode credits, or set up your own model in Agent settings", 401);
@@ -404,27 +445,27 @@ export class AgentRunner {
         })),
       }, signal);
       conversation.billedMicro += result.billedMicro ?? 0;
-      const calls = result.message.tool_calls?.filter((call) => call?.function?.name) ?? [];
+      const calls = (result.toolCalls ?? normalizeToolCalls(result.message.tool_calls)).filter((call) => call?.name);
       conversation.messages.push({
         role: "assistant",
         content: result.message.content ?? null,
-        ...(calls.length ? { tool_calls: calls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.function.name, arguments: call.function.arguments ?? "{}" } })) } : {}),
+        ...(calls.length ? { tool_calls: calls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}),
       });
       this.save(conversation);
       if (!calls.length) return;
       for (const call of calls) {
-        const content = signal.aborted ? "Stopped by the user." : await this.callTool(tools, call.function.name, call.function.arguments, conversation.messages);
+        const content = signal.aborted ? "Stopped by the user." : await this.callTool(tools, call.name, call.args, conversation.messages);
         conversation.messages.push({ role: "tool", tool_call_id: call.id, content });
         this.save(conversation);
       }
     }
   }
 
-  private async callTool(tools: AgentToolSession, name: string, rawArgs: string | undefined, messages: AgentMessage[]): Promise<string> {
+  private async callTool(tools: AgentToolSession, name: string, rawArgs: unknown, messages: AgentMessage[]): Promise<string> {
     if (HIDDEN_TOOLS.has(name)) return "Error: this tool is not available.";
     let args: Record<string, unknown>;
     try {
-      const parsed = JSON.parse(rawArgs || "{}");
+      const parsed = typeof rawArgs === "string" ? JSON.parse(rawArgs || "{}") : (rawArgs ?? {});
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
       args = parsed;
     } catch {
@@ -686,36 +727,289 @@ export function spawnMcpHelper(helperPath: string, env: NodeJS.ProcessEnv, cwd: 
   return spawn(helperPath, ["serve"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env, cwd });
 }
 
-/** OpenAI-compatible chat completions on the user's own server (Ollama, LM Studio, OpenRouter, OpenAI...). */
+export function normalizeGatewayBaseUrl(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/, "");
+  try {
+    const url = new URL(trimmed);
+    if (!/(^|\/)v1(?:\/|$)/i.test(url.pathname)) url.pathname = `${url.pathname.replace(/\/+$/, "")}/v1`;
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}${url.search}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function detectApiFormat(baseUrl: string): AgentApiFormat | undefined {
+  try { return new URL(baseUrl).hostname === "api.anthropic.com" ? "anthropic-messages" : undefined; } catch { return undefined; }
+}
+
+function isApiFormat(value: unknown): value is AgentApiFormat {
+  return value === "openai-chat" || value === "openai-responses" || value === "anthropic-messages";
+}
+
+function parseArgsObject(value: unknown): Record<string, unknown> {
+  try {
+    const parsed = typeof value === "string" ? JSON.parse(value || "{}") : (value ?? {});
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+
+export function normalizeToolCalls(calls: unknown): AgentToolCall[] {
+  if (!Array.isArray(calls)) return [];
+  return calls.flatMap((call: any, index) => {
+    const name = typeof call?.name === "string" ? call.name : call?.function?.name;
+    if (!name) return [];
+    return [{ id: String(call?.id ?? call?.call_id ?? `call_${index}`), name, args: parseArgsObject(call?.args ?? call?.arguments ?? call?.function?.arguments) }];
+  });
+}
+
+export function normalizeToolResults(messages: unknown): AgentToolResult[] {
+  if (!Array.isArray(messages)) return [];
+  return messages.flatMap((message: any) => {
+    if (message?.role === "tool" && message.tool_call_id) return [{ id: String(message.tool_call_id), result: String(message.content ?? "") }];
+    if (message?.type === "function_call_output" && message.call_id) return [{ id: String(message.call_id), result: String(message.output ?? "") }];
+    if (message?.type === "tool_result" && message.tool_use_id) return [{ id: String(message.tool_use_id), result: String(message.content ?? "") }];
+    return [];
+  });
+}
+
+function normalizedResult(message: AgentMessage, toolCalls: AgentToolCall[] = []): AgentChatResult {
+  return { message, toolCalls };
+}
+
+async function readGatewayResponse(response: Response): Promise<{ stream: boolean; data: any }> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.includes("text/event-stream")) return { stream: false, data: await response.json().catch(() => undefined) };
+  const reader = response.body?.getReader();
+  if (!reader) return { stream: true, data: [] };
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    text += decoder.decode(value, { stream: !done });
+    if (done) break;
+  }
+  const events: any[] = [];
+  let event = "";
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("event:")) { event = line.slice(6).trim(); continue; }
+    if (!line.startsWith("data:")) continue;
+    const raw = line.slice(5).trim();
+    if (!raw || raw === "[DONE]") continue;
+    try { events.push({ ...(JSON.parse(raw) as object), ...(event ? { __event: event } : {}) }); } catch {}
+    event = "";
+  }
+  return { stream: true, data: events };
+}
+
+function gatewayError(response: Response, body: any): never {
+  const detail = typeof body?.error === "string" ? body.error : body?.error?.message ?? body?.message;
+  throw new AgentError(`Your model server answered ${response.status}${detail ? `: ${String(detail).slice(0, 300)}` : ""}`, 502);
+}
+
+async function callGateway(fetchFn: typeof fetch, url: string, init: RequestInit, signal: AbortSignal, server: string): Promise<{ stream: boolean; data: any }> {
+  let response: Response;
+  try { response = await fetchFn(url, { ...init, signal }); }
+  catch (error) {
+    if (signal.aborted) throw error;
+    throw new AgentError(`Your model server at ${server} did not answer`, 502);
+  }
+  const result = await readGatewayResponse(response);
+  if (!response.ok) gatewayError(response, result.data);
+  return result;
+}
+
+function chatRequestMessages(request: AgentChatRequest): AgentMessage[] {
+  return request.messages.filter((message): message is AgentMessage => message.role !== "system");
+}
+
+function chatCompletionsResult(data: any, stream = false): AgentChatResult {
+  if (!stream) {
+    const message = data?.choices?.[0]?.message;
+    if (!message) throw new AgentError("Your model server sent no answer", 502);
+    return normalizedResult({ role: "assistant", content: typeof message.content === "string" ? message.content : null, tool_calls: message.tool_calls }, normalizeToolCalls(message.tool_calls));
+  }
+  let content = "";
+  const calls = new Map<number, AgentToolCall>();
+  for (const event of data as any[]) {
+    const delta = event?.choices?.[0]?.delta;
+    if (typeof delta?.content === "string") content += delta.content;
+    for (const call of delta?.tool_calls ?? []) {
+      const index = Number(call.index ?? 0);
+      const current = calls.get(index) ?? { id: String(call.id ?? `call_${index}`), name: "", args: {} };
+      if (call.id) current.id = String(call.id);
+      if (call.function?.name) current.name += String(call.function.name);
+      if (call.function?.arguments) {
+        const previous = (current as AgentToolCall & { raw?: string }).raw ?? "";
+        (current as AgentToolCall & { raw: string }).raw = previous + String(call.function.arguments);
+        current.args = parseArgsObject((current as AgentToolCall & { raw: string }).raw);
+      }
+      calls.set(index, current);
+    }
+  }
+  const toolCalls = [...calls.values()].filter((call) => call.name).map(({ id, name, args }) => ({ id, name, args }));
+  return normalizedResult({ role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }, toolCalls);
+}
+
+function responsesInput(request: AgentChatRequest): { instructions?: string; input: any[] } {
+  const system = request.messages.find((message) => message.role === "system");
+  const input: any[] = [];
+  for (const message of chatRequestMessages(request)) {
+    if (message.role === "tool") input.push({ type: "function_call_output", call_id: message.tool_call_id, output: message.content ?? "" });
+    else if (message.role === "assistant") {
+      if (message.content) input.push({ role: "assistant", content: [{ type: "output_text", text: message.content }] });
+      for (const call of message.tool_calls ?? []) input.push({ type: "function_call", call_id: call.id, name: call.function.name, arguments: call.function.arguments });
+    } else input.push({ role: "user", content: [{ type: "input_text", text: message.content ?? "" }] });
+  }
+  return { ...(system?.content ? { instructions: system.content } : {}), input };
+}
+
+function responsesResult(data: any, stream = false): AgentChatResult {
+  if (!stream) return responsesOutputResult(data?.output ?? []);
+  let content = "";
+  const calls = new Map<string, AgentToolCall>();
+  const indexes = new Map<number, string>();
+  const itemIds = new Map<string, string>();
+  for (const event of data as any[]) {
+    const type = event?.__event ?? event?.type;
+    if (type === "response.output_text.delta") content += String(event.delta ?? "");
+    if (type === "response.output_item.added" && event.item?.type === "function_call") {
+      const id = String(event.item.call_id ?? event.item.id ?? `call_${event.output_index ?? calls.size}`);
+      calls.set(id, { id, name: String(event.item.name ?? ""), args: {} });
+      if (event.item.id) itemIds.set(String(event.item.id), id);
+      if (Number.isFinite(event.output_index)) indexes.set(Number(event.output_index), id);
+    }
+    if (type === "response.output_item.done" && event.item?.type === "function_call") {
+      const id = String(event.item.call_id ?? event.item.id ?? `call_${event.output_index ?? calls.size}`);
+      calls.set(id, { id, name: String(event.item.name ?? ""), args: parseArgsObject(event.item.arguments) });
+      if (event.item.id) itemIds.set(String(event.item.id), id);
+      if (Number.isFinite(event.output_index)) indexes.set(Number(event.output_index), id);
+    }
+    if (type === "response.function_call_arguments.delta") {
+      const id = itemIds.get(String(event.item_id)) ?? (Number.isFinite(event.output_index) ? indexes.get(Number(event.output_index)) : undefined) ?? `call_${calls.size}`;
+      const current = calls.get(id) ?? { id, name: String(event.name ?? ""), args: {} };
+      const raw = ((current as AgentToolCall & { raw?: string }).raw ?? "") + String(event.delta ?? "");
+      (current as AgentToolCall & { raw: string }).raw = raw;
+      current.args = parseArgsObject(raw);
+      calls.set(id, current);
+    }
+  }
+  const toolCalls = [...calls.values()].filter((call) => call.name).map(({ id, name, args }) => ({ id, name, args }));
+  return normalizedResult({ role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }, toolCalls);
+}
+
+function responsesOutputResult(output: any[]): AgentChatResult {
+  let content = "";
+  const toolCalls: AgentToolCall[] = [];
+  for (const item of output) {
+    if (item?.type === "message") for (const part of item.content ?? []) if (part?.type === "output_text") content += String(part.text ?? "");
+    if (item?.type === "function_call") toolCalls.push({ id: String(item.call_id ?? item.id), name: String(item.name ?? ""), args: parseArgsObject(item.arguments) });
+  }
+  return normalizedResult({ role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }, toolCalls);
+}
+
+function anthropicMessages(request: AgentChatRequest): { system?: string; messages: any[] } {
+  const system = request.messages.find((message) => message.role === "system");
+  const messages: any[] = [];
+  const append = (role: "user" | "assistant", content: any[]) => {
+    const previous = messages.at(-1);
+    if (previous?.role === role) previous.content.push(...content);
+    else messages.push({ role, content });
+  };
+  for (const message of chatRequestMessages(request)) {
+    if (message.role === "tool") append("user", [{ type: "tool_result", tool_use_id: message.tool_call_id, content: message.content ?? "" }]);
+    else if (message.role === "assistant") append("assistant", [
+      ...(message.content ? [{ type: "text", text: message.content }] : []),
+      ...(message.tool_calls ?? []).map((call) => ({ type: "tool_use", id: call.id, name: call.function.name, input: parseArgsObject(call.function.arguments) })),
+    ]);
+    else append("user", [{ type: "text", text: message.content ?? "" }]);
+  }
+  return { ...(system?.content ? { system: system.content } : {}), messages };
+}
+
+function anthropicResult(data: any, stream = false): AgentChatResult {
+  if (!stream) return anthropicContentResult(data?.content ?? []);
+  let content = "";
+  const calls = new Map<string, AgentToolCall>();
+  const indexes = new Map<number, string>();
+  for (const event of data as any[]) {
+    const type = event?.__event ?? event?.type;
+    if (type === "content_block_start" && event.content_block?.type === "tool_use") {
+      const block = event.content_block;
+      calls.set(String(block.id), { id: String(block.id), name: String(block.name ?? ""), args: parseArgsObject(block.input) });
+      if (Number.isFinite(event.index)) indexes.set(Number(event.index), String(block.id));
+    }
+    if (type === "content_block_delta") {
+      if (event.delta?.type === "text_delta") content += String(event.delta.text ?? "");
+      if (event.delta?.type === "input_json_delta") {
+        const id = indexes.get(Number(event.index)) ?? String(event.index ?? calls.keys().next().value ?? `call_${calls.size}`);
+        const current = calls.get(id) ?? { id, name: "", args: {} };
+        const raw = ((current as AgentToolCall & { raw?: string }).raw ?? "") + String(event.delta.partial_json ?? "");
+        (current as AgentToolCall & { raw: string }).raw = raw;
+        current.args = parseArgsObject(raw);
+        calls.set(id, current);
+      }
+    }
+  }
+  const toolCalls = [...calls.values()].filter((call) => call.name).map(({ id, name, args }) => ({ id, name, args }));
+  return normalizedResult({ role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }, toolCalls);
+}
+
+function anthropicContentResult(content: any[]): AgentChatResult {
+  let text = "";
+  const toolCalls: AgentToolCall[] = [];
+  for (const block of content) {
+    if (block?.type === "text") text += String(block.text ?? "");
+    if (block?.type === "tool_use") toolCalls.push({ id: String(block.id), name: String(block.name ?? ""), args: parseArgsObject(block.input) });
+  }
+  return normalizedResult({ role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }, toolCalls);
+}
+
+type OwnModelSettings = { baseUrl: string; model: string; apiKey?: string };
+
+export function openAiChatCompletionsChat(settings: OwnModelSettings, fetchFn: typeof fetch = fetch): AgentChat {
+  const baseUrl = normalizeGatewayBaseUrl(settings.baseUrl);
+  return async (request, signal) => {
+    const response = await callGateway(fetchFn, `${baseUrl}/chat/completions`, {
+      method: "POST", headers: { "content-type": "application/json", ...(settings.apiKey ? { authorization: `Bearer ${settings.apiKey}` } : {}) },
+      body: JSON.stringify({ model: settings.model, messages: request.messages, tools: request.tools, stream: true, ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}) }),
+    }, signal, baseUrl);
+    return chatCompletionsResult(response.data, response.stream);
+  };
+}
+
+export function openAiResponsesChat(settings: OwnModelSettings, fetchFn: typeof fetch = fetch): AgentChat {
+  const baseUrl = normalizeGatewayBaseUrl(settings.baseUrl);
+  return async (request, signal) => {
+    const converted = responsesInput(request);
+    const response = await callGateway(fetchFn, `${baseUrl}/responses`, {
+      method: "POST", headers: { "content-type": "application/json", ...(settings.apiKey ? { authorization: `Bearer ${settings.apiKey}` } : {}) },
+      body: JSON.stringify({ model: settings.model, ...converted, tools: request.tools.map((tool) => ({ type: "function", name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters })), store: false, stream: true, ...(request.maxTokens ? { max_output_tokens: request.maxTokens } : {}) }),
+    }, signal, baseUrl);
+    return responsesResult(response.data, response.stream);
+  };
+}
+
+export function anthropicMessagesChat(settings: OwnModelSettings, fetchFn: typeof fetch = fetch): AgentChat {
+  const baseUrl = normalizeGatewayBaseUrl(settings.baseUrl);
+  return async (request, signal) => {
+    if (!settings.apiKey) throw new AgentError("An API key is required for Anthropic Messages");
+    const converted = anthropicMessages(request);
+    const response = await callGateway(fetchFn, `${baseUrl}/messages`, {
+      method: "POST", headers: { "content-type": "application/json", "x-api-key": settings.apiKey, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: settings.model, ...converted, tools: request.tools.map((tool) => ({ name: tool.function.name, description: tool.function.description, input_schema: tool.function.parameters })), max_tokens: request.maxTokens ?? 4096, stream: true }),
+    }, signal, baseUrl);
+    return anthropicResult(response.data, response.stream);
+  };
+}
+
+/** Selects one gateway adapter; all adapters expose the same AgentChat interface. */
 export function ownModelChat(
-  settings: { baseUrl: string; model: string; apiKey?: string },
+  settings: OwnModelSettings & { apiFormat?: AgentApiFormat },
   fetchFn: typeof fetch = fetch,
 ): AgentChat {
-  return async (request, signal) => {
-    let response: Response;
-    try {
-      response = await fetchFn(`${settings.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(settings.apiKey ? { authorization: `Bearer ${settings.apiKey}` } : {}),
-        },
-        body: JSON.stringify({ model: settings.model, messages: request.messages, tools: request.tools }),
-        signal,
-      });
-    } catch (error) {
-      if (signal.aborted) throw error;
-      throw new AgentError(`Your model server at ${settings.baseUrl} did not answer`, 502);
-    }
-    const body = await response.json().catch(() => undefined) as any;
-    if (!response.ok) {
-      const detail = typeof body?.error === "string" ? body.error : body?.error?.message;
-      throw new AgentError(`Your model server answered ${response.status}${detail ? `: ${String(detail).slice(0, 300)}` : ""}`, 502);
-    }
-    const message = body?.choices?.[0]?.message;
-    if (!message) throw new AgentError("Your model server sent no answer", 502);
-    return { message };
-  };
+  if (settings.apiFormat === "openai-responses") return openAiResponsesChat(settings, fetchFn);
+  if (settings.apiFormat === "anthropic-messages") return anthropicMessagesChat(settings, fetchFn);
+  return openAiChatCompletionsChat(settings, fetchFn);
 }
 
 /** AliasMode credits: Cloud forwards to the agent model and charges the free allowance, then the wallet. */

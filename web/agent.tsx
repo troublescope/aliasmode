@@ -12,6 +12,7 @@ import {
   fetchAgentUsage,
   resumeAgentConversation,
   saveAgentSettings,
+  testAgentConnection,
   sendAgentMessage,
   startAgentConversation,
   stopAgentConversation,
@@ -19,6 +20,7 @@ import {
   type AgentConversationSummary,
   type AgentMessage,
   type AgentSettingsView,
+  type AgentApiFormat,
 } from "./api.ts";
 import type { AiUsageResponse, GetWalletResponse } from "../contracts/cloud-v1.ts";
 
@@ -742,16 +744,26 @@ function AgentSettingsPanel({ settings, onSaved, onClose }: {
   const [source, setSource] = useState(settings.source);
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [model, setModel] = useState(settings.model);
+  const [apiFormat, setApiFormat] = useState<AgentApiFormat>(settings.apiFormat ?? "openai-chat");
   const [apiKey, setApiKey] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"saving" | "testing" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const save = async (key: string | undefined) => {
-    setBusy(true); setError(null);
+    setBusy("saving"); setError(null);
     try {
-      onSaved(await saveAgentSettings(source === "own" ? { source, baseUrl: baseUrl.trim(), model: model.trim(), apiKey: key } : { source }));
+      onSaved(await saveAgentSettings(source === "own" ? { source, baseUrl: baseUrl.trim(), model: model.trim(), apiKey: key, apiFormat } : { source }));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
-    } finally { setBusy(false); }
+    } finally { setBusy(null); }
+  };
+  const test = async () => {
+    setBusy("testing"); setError(null);
+    try {
+      await testAgentConnection({ source: "own", baseUrl: baseUrl.trim(), model: model.trim(), apiKey: apiKey.trim() || undefined, apiFormat });
+      setError(t("Connection successful."));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally { setBusy(null); }
   };
   const option = (value: "aliasmode" | "own", title: string, hint: string) =>
     <label className={`agent-source${source === value ? " on" : ""}`}>
@@ -764,17 +776,23 @@ function AgentSettingsPanel({ settings, onSaved, onClose }: {
       {option("aliasmode", t("AliasMode AI (recommended)"), t("Uses your free monthly credits, then your workspace balance."))}
       {option("own", t("Your own model (advanced)"), t("Any OpenAI-compatible server such as Ollama, LM Studio or OpenRouter."))}
     </div>
-    {source === "own" && <div className="agent-own">
-      <label className="fld"><span>{t("Server URL")}</span><input className="input" value={baseUrl} placeholder="http://localhost:11434/v1" onChange={(event) => setBaseUrl(event.target.value)} /></label>
-      <label className="fld"><span>{t("Model")}</span><input className="input" value={model} placeholder="llama3.1" onChange={(event) => setModel(event.target.value)} /></label>
-      <label className="fld"><span>{t("API key")}</span><input className="input" type="password" autoComplete="off" value={apiKey} placeholder={settings.hasKey ? t("Saved. Leave blank to keep it.") : t("Optional")} onChange={(event) => setApiKey(event.target.value)} /></label>
-      {settings.hasKey && <button type="button" className="agent-link agent-remove-key" disabled={busy} onClick={() => void save("")}>{t("Remove saved key")}</button>}
+      {source === "own" && <div className="agent-own">
+      <label className="fld"><span>{t("Server URL")}</span><input name="baseUrl" className="input" value={baseUrl} placeholder="http://localhost:11434/v1" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(event) => setBaseUrl(event.target.value)} /></label>
+      <label className="fld"><span>{t("API format")}</span><select name="apiFormat" className="input" value={apiFormat} onChange={(event) => setApiFormat(event.target.value as AgentApiFormat)}>
+        <option value="openai-chat">{t("OpenAI Chat Completions")}</option>
+        <option value="openai-responses">{t("OpenAI Responses")}</option>
+        <option value="anthropic-messages">{t("Anthropic Messages")}</option>
+      </select></label>
+      <label className="fld"><span>{t("Model")}</span><input name="model" className="input" value={model} placeholder="llama3.1" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(event) => setModel(event.target.value)} /></label>
+      <label className="fld"><span>{t("API key")}{apiFormat === "anthropic-messages" && !settings.hasKey ? " *" : ""}</span><input name="apiKey" className="input" type="password" autoComplete="new-password" value={apiKey} required={apiFormat === "anthropic-messages" && !settings.hasKey} placeholder={settings.hasKey ? t("Saved. Leave blank to keep it.") : apiFormat === "anthropic-messages" ? t("Required") : t("Optional")} onChange={(event) => setApiKey(event.target.value)} /></label>
+      {settings.hasKey && apiFormat !== "anthropic-messages" && <button type="button" className="agent-link agent-remove-key" disabled={!!busy} onClick={() => void save("")}>{t("Remove saved key")}</button>}
     </div>}
     <p className="agent-settings-hint">{t("Page content the agent reads is sent to the model you choose.")}</p>
-    {error && <div className="agent-error" role="alert">{error}</div>}
+    {error && <div className={`agent-error${error === t("Connection successful.") ? " success" : ""}`} role={error === t("Connection successful.") ? "status" : "alert"} aria-live="polite">{error}</div>}
     <div className="agent-settings-actions">
       <button type="button" className="btn ghost sm" onClick={onClose}>{t("Cancel")}</button>
-      <button type="submit" className="btn primary sm" disabled={busy || (source === "own" && (!baseUrl.trim() || !model.trim()))}>{busy ? t("Saving…") : t("Save")}</button>
+      {source === "own" && <button type="button" className="btn sm" disabled={!!busy || !baseUrl.trim() || !model.trim()} onClick={() => void test()}>{busy === "testing" ? t("Testing…") : t("Test connection")}</button>}
+      <button type="submit" className="btn primary sm" disabled={!!busy || (source === "own" && (!baseUrl.trim() || !model.trim()))}>{busy === "saving" ? t("Saving…") : t("Save")}</button>
     </div>
   </form>;
 }

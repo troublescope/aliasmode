@@ -16,7 +16,7 @@ import type {
 } from "../contracts/cloud-v1.ts";
 import type { ScriptRun } from "../scripts.ts";
 import type { ScheduleJob, ScheduleState } from "../scheduler.ts";
-import type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView } from "../agent-runner.ts";
+import type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView, AgentApiFormat } from "../agent-runner.ts";
 import type { PythonRuntimeStatus } from "../python-runtime.ts";
 import type { ServicesResult } from "../services-directory.ts";
 import type { RuntimeDownload } from "../runtime-download.ts";
@@ -1281,7 +1281,7 @@ export async function fetchScriptLog(runId: string, offset: number): Promise<{ t
 }
 
 // ---- AI agent -------------------------------------------------------------------
-export type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView };
+export type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView, AgentApiFormat };
 
 /** The desktop window sends its script capability; the dashboard in a browser (source checkout) needs none. */
 async function agentRequest(path: string, init: RequestInit = {}): Promise<any> {
@@ -1304,8 +1304,12 @@ export async function fetchAgentUsage(): Promise<AiUsageResponse | null> {
   return (await agentRequest("/ui/api/agent/usage")).usage ?? null;
 }
 
-export async function saveAgentSettings(input: { source: "aliasmode" | "own"; baseUrl?: string; model?: string; apiKey?: string }): Promise<AgentSettingsView> {
+export async function saveAgentSettings(input: { source: "aliasmode" | "own"; baseUrl?: string; model?: string; apiKey?: string; apiFormat?: AgentApiFormat }): Promise<AgentSettingsView> {
   return (await agentRequest("/ui/api/agent/settings", { method: "POST", body: JSON.stringify(input) })).settings;
+}
+
+export async function testAgentConnection(input: { source: "own"; baseUrl: string; model: string; apiKey?: string; apiFormat?: AgentApiFormat }): Promise<void> {
+  await agentRequest("/ui/api/agent/test-connection", { method: "POST", body: JSON.stringify(input) });
 }
 
 export async function startAgentConversation(prompt: string): Promise<AgentConversation> {
